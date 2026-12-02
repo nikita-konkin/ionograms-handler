@@ -191,18 +191,18 @@ def follow(conn, tx: str, rx: str) -> dict:
                            "ORDER BY datetime DESC LIMIT ?", (tx, rx, live.GAPS + 1))
     if not recent:
         raise LookupError(f"no soundings of {tx} -> {rx}")
-    _hold(conn, tx, rx, recent[0]["datetime"],
-          live.Ledger(times=tuple(sorted(_epoch(r["datetime"]) for r in recent)))
-          .to_dict())
-    conn.commit()
+    with conn:
+        _hold(conn, tx, rx, recent[0]["datetime"],
+              live.Ledger(times=tuple(sorted(_epoch(r["datetime"]) for r in recent)))
+              .to_dict())
     return {"tx": tx, "rx": rx, "followed": True, "taken_at": recent[0]["datetime"]}
 
 
 def stop(conn, tx: str, rx: str) -> dict:
     """Stop following the circuit ``tx`` -> ``rx``: its forecasts waiting are
     dropped, and its events kept."""
-    conn.execute("DELETE FROM live_circuit WHERE tx = ? AND rx = ?", (tx, rx))
-    conn.commit()
+    with conn:
+        conn.execute("DELETE FROM live_circuit WHERE tx = ? AND rx = ?", (tx, rx))
     return {"tx": tx, "rx": rx, "followed": False}
 
 

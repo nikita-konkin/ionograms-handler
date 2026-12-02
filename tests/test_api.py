@@ -11,6 +11,7 @@ different.
 from __future__ import annotations
 
 import json
+import random
 import re
 import shutil
 import time
@@ -4737,3 +4738,16 @@ def test_the_leaderboard_shows_the_last_days_error(client, api_db, tmp_path):
                   {"n": 30, "mae": 1.37}, detail={"day": {"n": 9, "mae": 2.61}})
     page = client.get("/ui/forecast?param=muf&tx=cyprus1&rx=rx").text
     assert "last 24 h 2.61" in page, "the console hides the last day's error"
+
+
+def test_healthz_tells_how_large_the_wal_is(client):
+    client.post("/stations/health", json=report(), headers=CTL)
+    wal = Path(f"{db.DEFAULT_DB}-wal").stat().st_size
+    assert client.get("/healthz").json()["wal_bytes"] == wal, \
+        "healthz does not say how large the WAL is"
+
+
+def test_healthz_is_not_ok_once_the_wal_passes_its_alarm(client, monkeypatch):
+    monkeypatch.setattr(db, "WAL_ALARM_BYTES", -random.randint(1, 4096))
+    assert client.get("/healthz").json()["ok"] is False, \
+        "healthz stays ok while the WAL is past its alarm"
