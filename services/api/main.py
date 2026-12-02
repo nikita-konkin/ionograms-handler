@@ -207,13 +207,19 @@ def healthz() -> dict:
     it is already visible to anyone who can reach the port, but without it the
     only way to tell a deployed fix from an undeployed one is to look for its
     effects.
+
+    And one about the database: the WAL's size, with ``ok`` false once it
+    passes `db.WAL_ALARM_BYTES`. Still a 200, because a restart does not
+    shrink a WAL and the image's healthcheck reads only the status.
     """
     stamp = build.info()
-    return {"ok": True, "version": VERSION,
+    wal = db.wal_bytes()
+    return {"ok": wal <= db.WAL_ALARM_BYTES, "version": VERSION,
             "build": stamp["sha"] or "source",
             "committed_at": stamp["committed_at"],
             "built_at": stamp["built_at"],
-            "started_at": stamp["started_at"]}
+            "started_at": stamp["started_at"],
+            "wal_bytes": wal}
 
 
 @app.get("/", include_in_schema=False)

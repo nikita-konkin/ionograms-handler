@@ -118,6 +118,19 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).strftime(TIME_FORMAT)
 
 
+#: WAL size, in bytes, past which `/healthz` says ``ok: false``. SQLite's own
+#: checkpoint restarts the WAL every thousand pages, so a healthy one stays
+#: near the size of its largest transaction; one past a gigabyte is held by a
+#: reader nothing is releasing, which on 2026-11-24 grew to 215 GB unseen.
+WAL_ALARM_BYTES = int(os.environ.get("WAL_ALARM_BYTES", str(1 << 30)))
+
+
+def wal_bytes(path: str | Path | None = None) -> int:
+    """Size of the database's WAL file, or 0 when there is none."""
+    wal = Path(f"{Path(path or DEFAULT_DB)}-wal")
+    return wal.stat().st_size if wal.exists() else 0
+
+
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
     path = Path(path or DEFAULT_DB)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -223,25 +236,25 @@ def store_health(conn: sqlite3.Connection, station: str, document: dict) -> int:
     agent than this server is never silently truncated to the fields this
     version happens to know about.
     """
-    cur = conn.execute(
-        "INSERT INTO health_report"
-        " (station, received_at, reported_at, healthy, agent_version, document)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (station, utcnow(), document.get("timestamp"),
-         _tri(document.get("healthy")), document.get("agent_version"),
-         json.dumps(document, sort_keys=True)),
-    )
-    report_id = int(cur.lastrowid)
-
-    for metric in document.get("metrics", []) or []:
-        conn.execute(
-            "INSERT OR REPLACE INTO health_metric"
-            " (report_id, name, value, ok, detail) VALUES (?, ?, ?, ?, ?)",
-            (report_id, str(metric.get("name")),
-             None if metric.get("value") is None else str(metric.get("value")),
-             _tri(metric.get("ok")), metric.get("detail") or ""),
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO health_report"
+            " (station, received_at, reported_at, healthy, agent_version, document)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (station, utcnow(), document.get("timestamp"),
+             _tri(document.get("healthy")), document.get("agent_version"),
+             json.dumps(document, sort_keys=True)),
         )
-    conn.commit()
+        report_id = int(cur.lastrowid)
+
+        for metric in document.get("metrics", []) or []:
+            conn.execute(
+                "INSERT OR REPLACE INTO health_metric"
+                " (report_id, name, value, ok, detail) VALUES (?, ?, ?, ?, ?)",
+                (report_id, str(metric.get("name")),
+                 None if metric.get("value") is None else str(metric.get("value")),
+                 _tri(metric.get("ok")), metric.get("detail") or ""),
+            )
     return report_id
 
 
@@ -298,16 +311,16 @@ def forget_station(conn: sqlite3.Connection, station: str) -> dict:
     # `health_metric` cascades from `health_report`, but only while
     # `PRAGMA foreign_keys` is on -- it is per connection, and a maintenance
     # script that forgot it would leave the metrics orphaned and invisible.
-    conn.execute("DELETE FROM health_metric WHERE report_id IN"
-                 " (SELECT id FROM health_report WHERE station = ?)", (station,))
-    reports = conn.execute("DELETE FROM health_report WHERE station = ?",
-                           (station,)).rowcount
-    commands = conn.execute("DELETE FROM command WHERE station = ?",
-                            (station,)).rowcount
-    previews = conn.execute("DELETE FROM station_preview WHERE station = ?",
-                            (station,)).rowcount
-    conn.execute("DELETE FROM sounder_block WHERE station = ?", (station,))
-    conn.commit()
+    with conn:
+        conn.execute("DELETE FROM health_metric WHERE report_id IN"
+                     " (SELECT id FROM health_report WHERE station = ?)", (station,))
+        reports = conn.execute("DELETE FROM health_report WHERE station = ?",
+                               (station,)).rowcount
+        commands = conn.execute("DELETE FROM command WHERE station = ?",
+                                (station,)).rowcount
+        previews = conn.execute("DELETE FROM station_preview WHERE station = ?",
+                                (station,)).rowcount
+        conn.execute("DELETE FROM sounder_block WHERE station = ?", (station,))
     return {"health_reports": reports, "commands": commands,
             "previews": previews, "kept": kept}
 
@@ -425,15 +438,15 @@ SUMMARY_FIELDS = ("tx", "t0", "source", "f_lo_mhz", "f_step_mhz", "columns",
 
 def keep_summary(conn: sqlite3.Connection, station: str, summary: dict) -> None:
     """Store one sounding's summary; a live one replaces an archived one, never back."""
-    conn.execute(
-        "INSERT INTO live_summary (station, %s) VALUES (?, %s)"
-        " ON CONFLICT(station, tx, t0) DO UPDATE SET %s"
-        " WHERE excluded.source = 'live' OR live_summary.source = 'archive'"
-        % (", ".join(SUMMARY_FIELDS), ", ".join("?" * len(SUMMARY_FIELDS)),
-           ", ".join("%s = excluded.%s" % (k, k) for k in SUMMARY_FIELDS[2:])),
-        (station, *[round(summary[k]) if k == "t0" else summary[k]
-                    for k in SUMMARY_FIELDS]))
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT INTO live_summary (station, %s) VALUES (?, %s)"
+            " ON CONFLICT(station, tx, t0) DO UPDATE SET %s"
+            " WHERE excluded.source = 'live' OR live_summary.source = 'archive'"
+            % (", ".join(SUMMARY_FIELDS), ", ".join("?" * len(SUMMARY_FIELDS)),
+               ", ".join("%s = excluded.%s" % (k, k) for k in SUMMARY_FIELDS[2:])),
+            (station, *[round(summary[k]) if k == "t0" else summary[k]
+                        for k in SUMMARY_FIELDS]))
 
 
 def summaries(conn: sqlite3.Connection, station: str, tx: str, since: float,
@@ -470,28 +483,28 @@ def save_preview(conn: sqlite3.Connection, station: str, tx: str,
     all -- a separate scheduler for a handful of rows would be more machinery
     than the problem.
     """
-    conn.execute(
-        "INSERT INTO station_preview"
-        " (station, tx, t0, received_at, width, height, freq_lo_hz,"
-        "  freq_hi_hz, range_lo_m, range_hi_m, cropped, image)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        " ON CONFLICT(station, tx) DO UPDATE SET"
-        "   t0 = excluded.t0, received_at = excluded.received_at,"
-        "   width = excluded.width, height = excluded.height,"
-        "   freq_lo_hz = excluded.freq_lo_hz, freq_hi_hz = excluded.freq_hi_hz,"
-        "   range_lo_m = excluded.range_lo_m, range_hi_m = excluded.range_hi_m,"
-        "   cropped = excluded.cropped, image = excluded.image",
-        (station, tx, meta.get("t0"), utcnow(),
-         meta.get("width"), meta.get("height"),
-         meta.get("freq_lo_hz"), meta.get("freq_hi_hz"),
-         meta.get("range_lo_m"), meta.get("range_hi_m"),
-         _tri(meta.get("cropped")), sqlite3.Binary(image)),
-    )
-    conn.execute(
-        "DELETE FROM station_preview WHERE received_at < ?",
-        ((datetime.now(timezone.utc)
-          - timedelta(days=PREVIEW_RETENTION_DAYS)).strftime(TIME_FORMAT),))
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT INTO station_preview"
+            " (station, tx, t0, received_at, width, height, freq_lo_hz,"
+            "  freq_hi_hz, range_lo_m, range_hi_m, cropped, image)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(station, tx) DO UPDATE SET"
+            "   t0 = excluded.t0, received_at = excluded.received_at,"
+            "   width = excluded.width, height = excluded.height,"
+            "   freq_lo_hz = excluded.freq_lo_hz, freq_hi_hz = excluded.freq_hi_hz,"
+            "   range_lo_m = excluded.range_lo_m, range_hi_m = excluded.range_hi_m,"
+            "   cropped = excluded.cropped, image = excluded.image",
+            (station, tx, meta.get("t0"), utcnow(),
+             meta.get("width"), meta.get("height"),
+             meta.get("freq_lo_hz"), meta.get("freq_hi_hz"),
+             meta.get("range_lo_m"), meta.get("range_hi_m"),
+             _tri(meta.get("cropped")), sqlite3.Binary(image)),
+        )
+        conn.execute(
+            "DELETE FROM station_preview WHERE received_at < ?",
+            ((datetime.now(timezone.utc)
+              - timedelta(days=PREVIEW_RETENTION_DAYS)).strftime(TIME_FORMAT),))
 
 
 def previews(conn: sqlite3.Connection, station: str) -> list[dict]:
@@ -524,12 +537,12 @@ def enqueue(conn: sqlite3.Connection, station: str, name: str,
     import uuid
 
     command_id = uuid.uuid4().hex
-    conn.execute(
-        "INSERT INTO command (id, station, name, params, issued_at, issued_by)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (command_id, station, name, json.dumps(params or {}), utcnow(), issued_by),
-    )
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT INTO command (id, station, name, params, issued_at, issued_by)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (command_id, station, name, json.dumps(params or {}), utcnow(), issued_by),
+        )
     return command_id
 
 
@@ -546,9 +559,9 @@ def take_pending(conn: sqlite3.Connection, station: str,
                    "SELECT * FROM command WHERE station = ? AND delivered_at IS NULL"
                    " ORDER BY issued_at LIMIT ?", (station, limit))
     if pending:
-        conn.executemany("UPDATE command SET delivered_at = ? WHERE id = ?",
-                         [(utcnow(), c["id"]) for c in pending])
-        conn.commit()
+        with conn:
+            conn.executemany("UPDATE command SET delivered_at = ? WHERE id = ?",
+                             [(utcnow(), c["id"]) for c in pending])
     return pending
 
 
@@ -566,10 +579,10 @@ def count_pending(conn: sqlite3.Connection, station: str) -> int:
 
 def acknowledge(conn: sqlite3.Connection, command_id: str, results: list) -> bool:
     ok = all(bool(r.get("ok")) for r in results) if results else False
-    cur = conn.execute(
-        "UPDATE command SET acked_at = ?, ok = ?, results = ? WHERE id = ?",
-        (utcnow(), int(ok), json.dumps(results), command_id))
-    conn.commit()
+    with conn:
+        cur = conn.execute(
+            "UPDATE command SET acked_at = ?, ok = ?, results = ? WHERE id = ?",
+            (utcnow(), int(ok), json.dumps(results), command_id))
     known = cur.rowcount > 0
     if known:
         _journal_epoch(conn, command_id, results)
@@ -661,20 +674,20 @@ def save_transmitter(conn: sqlite3.Connection, station: str, code: str,
     entries = [dict(entry, id=int(sounder_id), transmit_name=code)
                for entry in timings]
 
-    conn.execute(
-        "INSERT INTO transmitter"
-        " (station, code, name, sounder_id, timings, evidence, verified_at,"
-        "  verified_by, note)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        " ON CONFLICT(station, code) DO UPDATE SET"
-        "   name = excluded.name, timings = excluded.timings,"
-        "   evidence = excluded.evidence, verified_at = excluded.verified_at,"
-        "   verified_by = excluded.verified_by, note = excluded.note",
-        (station, code, name, int(sounder_id), json.dumps(entries),
-         None if evidence is None else json.dumps(evidence),
-         utcnow(), verified_by, note),
-    )
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT INTO transmitter"
+            " (station, code, name, sounder_id, timings, evidence, verified_at,"
+            "  verified_by, note)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(station, code) DO UPDATE SET"
+            "   name = excluded.name, timings = excluded.timings,"
+            "   evidence = excluded.evidence, verified_at = excluded.verified_at,"
+            "   verified_by = excluded.verified_by, note = excluded.note",
+            (station, code, name, int(sounder_id), json.dumps(entries),
+             None if evidence is None else json.dumps(evidence),
+             utcnow(), verified_by, note),
+        )
     found = transmitter(conn, station, code)
     if found is None:                                         # pragma: no cover
         raise RuntimeError(f"{station}/{code} vanished between write and read")
@@ -703,9 +716,9 @@ def transmitter(conn: sqlite3.Connection, station: str,
 
 def delete_transmitter(conn: sqlite3.Connection, station: str,
                        code: str) -> bool:
-    cur = conn.execute("DELETE FROM transmitter WHERE station = ? AND code = ?",
-                       (station, code))
-    conn.commit()
+    with conn:
+        cur = conn.execute("DELETE FROM transmitter WHERE station = ? AND code = ?",
+                           (station, code))
     return cur.rowcount > 0
 
 
@@ -750,24 +763,24 @@ def record_epoch(conn: sqlite3.Connection, station: str, changes: dict,
     station is told apart from one an acknowledgement has already recorded.
     """
     now = utcnow()
-    conn.execute("UPDATE config_epoch SET valid_to = ?"
-                 " WHERE station = ? AND valid_to IS NULL", (now, station))
-    cur = conn.execute(
-        "INSERT INTO config_epoch (station, valid_from, valid_to, changes,"
-        " changed_by, note, config_hash) VALUES (?, ?, NULL, ?, ?, ?, ?)",
-        (station, now, json.dumps(changes, sort_keys=True), changed_by, note,
-         config_hash))
-    conn.commit()
+    with conn:
+        conn.execute("UPDATE config_epoch SET valid_to = ?"
+                     " WHERE station = ? AND valid_to IS NULL", (now, station))
+        cur = conn.execute(
+            "INSERT INTO config_epoch (station, valid_from, valid_to, changes,"
+            " changed_by, note, config_hash) VALUES (?, ?, NULL, ?, ?, ?, ?)",
+            (station, now, json.dumps(changes, sort_keys=True), changed_by, note,
+             config_hash))
     return int(cur.lastrowid)
 
 
 def keep_block(conn: sqlite3.Connection, station: str, block: dict) -> None:
     """Store, or replace, a station's last whole ``sounder_config``."""
-    conn.execute("INSERT INTO sounder_block (station, received_at, block)"
-                 " VALUES (?, ?, ?) ON CONFLICT(station) DO UPDATE SET"
-                 " received_at = excluded.received_at, block = excluded.block",
-                 (station, utcnow(), json.dumps(block)))
-    conn.commit()
+    with conn:
+        conn.execute("INSERT INTO sounder_block (station, received_at, block)"
+                     " VALUES (?, ?, ?) ON CONFLICT(station) DO UPDATE SET"
+                     " received_at = excluded.received_at, block = excluded.block",
+                     (station, utcnow(), json.dumps(block)))
 
 
 def block(conn: sqlite3.Connection, station: str) -> dict | None:
@@ -780,11 +793,11 @@ def block(conn: sqlite3.Connection, station: str) -> dict | None:
 def keep_literals(conn: sqlite3.Connection, station: str, config_hash: str,
                   literals: dict) -> None:
     """File what an ionozond sounder reads under its hash, once."""
-    conn.execute("INSERT OR IGNORE INTO sounder_literals (station, config_hash,"
-                 " literals, first_seen) VALUES (?, ?, ?, ?)",
-                 (station, config_hash, json.dumps(literals, sort_keys=True),
-                  utcnow()))
-    conn.commit()
+    with conn:
+        conn.execute("INSERT OR IGNORE INTO sounder_literals (station, config_hash,"
+                     " literals, first_seen) VALUES (?, ?, ?, ?)",
+                     (station, config_hash, json.dumps(literals, sort_keys=True),
+                      utcnow()))
 
 
 def literals(conn: sqlite3.Connection, station: str,
@@ -827,27 +840,27 @@ def archive(conn: sqlite3.Connection, archive_id: int) -> dict | None:
 
 def add_archive(conn: sqlite3.Connection, *, name: str, relpath: str,
                 methods: str, format: str | None = None) -> int:
-    cur = conn.execute(
-        "INSERT INTO archive (name, relpath, format, methods, enabled,"
-        " added_at) VALUES (?, ?, ?, ?, 1, ?)",
-        (name, relpath, format, methods, utcnow()))
-    conn.commit()
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO archive (name, relpath, format, methods, enabled,"
+            " added_at) VALUES (?, ?, ?, ?, 1, ?)",
+            (name, relpath, format, methods, utcnow()))
     return int(cur.lastrowid)
 
 
 def set_archive_enabled(conn: sqlite3.Connection, archive_id: int,
                         enabled: bool) -> bool:
-    cur = conn.execute("UPDATE archive SET enabled = ? WHERE id = ?",
-                       (1 if enabled else 0, archive_id))
-    conn.commit()
+    with conn:
+        cur = conn.execute("UPDATE archive SET enabled = ? WHERE id = ?",
+                           (1 if enabled else 0, archive_id))
     return cur.rowcount > 0
 
 
 def set_archive_methods(conn: sqlite3.Connection, archive_id: int,
                         methods: str) -> bool:
-    cur = conn.execute("UPDATE archive SET methods = ? WHERE id = ?",
-                       (methods, archive_id))
-    conn.commit()
+    with conn:
+        cur = conn.execute("UPDATE archive SET methods = ? WHERE id = ?",
+                           (methods, archive_id))
     return cur.rowcount > 0
 
 
@@ -861,9 +874,9 @@ def set_archive_format(conn: sqlite3.Connection, archive_id: int,
     re-ingested -- which is what lets soundings removed under
     `archive_orphans` stay removed.
     """
-    cur = conn.execute("UPDATE archive SET format = ? WHERE id = ?",
-                       (format, archive_id))
-    conn.commit()
+    with conn:
+        cur = conn.execute("UPDATE archive SET format = ? WHERE id = ?",
+                           (format, archive_id))
     return cur.rowcount > 0
 
 
@@ -907,11 +920,11 @@ def delete_archive_orphans(conn: sqlite3.Connection, archive_id: int) -> int:
     allowed = (("lfs", "echo_window") if row["format"] == "lfs"
                else (row["format"],))
     marks = ",".join("?" for _ in allowed)
-    cur = conn.execute(
-        "DELETE FROM sounding"
-        f" WHERE path LIKE ? AND (format IS NULL OR format NOT IN ({marks}))",
-        (prefix + "%", *allowed))
-    conn.commit()
+    with conn:
+        cur = conn.execute(
+            "DELETE FROM sounding"
+            f" WHERE path LIKE ? AND (format IS NULL OR format NOT IN ({marks}))",
+            (prefix + "%", *allowed))
     return cur.rowcount
 
 
@@ -960,11 +973,11 @@ def create_principal(conn: sqlite3.Connection, name: str, role: str, *,
     if not name:
         raise ValueError("an account needs a name")
     token = new_token()
-    conn.execute(
-        "INSERT INTO principal (name, role, token_sha256, note, created_at,"
-        " created_by) VALUES (?,?,?,?,?,?)",
-        (name, role, token_digest(token), note, utcnow(), by))
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT INTO principal (name, role, token_sha256, note, created_at,"
+            " created_by) VALUES (?,?,?,?,?,?)",
+            (name, role, token_digest(token), note, utcnow(), by))
     return one(conn, "SELECT * FROM principal WHERE name = ?", (name,)), token
 
 
@@ -994,9 +1007,9 @@ def disable_principal(conn: sqlite3.Connection, principal_id: int) -> dict | Non
     if row is None:
         return None
     if row["disabled_at"] is None:
-        conn.execute("UPDATE principal SET disabled_at = ? WHERE id = ?",
-                     (utcnow(), principal_id))
-        conn.commit()
+        with conn:
+            conn.execute("UPDATE principal SET disabled_at = ? WHERE id = ?",
+                         (utcnow(), principal_id))
     return one(conn, "SELECT id, name, role, disabled_at FROM principal"
                      " WHERE id = ?", (principal_id,))
 
@@ -1011,9 +1024,9 @@ def enable_principal(conn: sqlite3.Connection, principal_id: int) -> dict | None
     row = one(conn, "SELECT * FROM principal WHERE id = ?", (principal_id,))
     if row is None:
         return None
-    conn.execute("UPDATE principal SET disabled_at = NULL WHERE id = ?",
-                 (principal_id,))
-    conn.commit()
+    with conn:
+        conn.execute("UPDATE principal SET disabled_at = NULL WHERE id = ?",
+                     (principal_id,))
     return one(conn, "SELECT id, name, role, disabled_at FROM principal"
                      " WHERE id = ?", (principal_id,))
 
@@ -1029,9 +1042,9 @@ def rotate_principal(conn: sqlite3.Connection,
     if row is None:
         return None
     token = new_token()
-    conn.execute("UPDATE principal SET token_sha256 = ? WHERE id = ?",
-                 (token_digest(token), principal_id))
-    conn.commit()
+    with conn:
+        conn.execute("UPDATE principal SET token_sha256 = ? WHERE id = ?",
+                     (token_digest(token), principal_id))
     return one(conn, "SELECT id, name, role FROM principal WHERE id = ?",
                (principal_id,)), token
 
@@ -1050,10 +1063,10 @@ def touch_principal(conn: sqlite3.Connection, row: dict) -> None:
     if last and last > stale:
         return
     try:
-        conn.execute("UPDATE principal SET last_seen_at = ? WHERE id = ?",
-                     (utcnow(), row["id"]))
-        conn.commit()
-    except sqlite3.Error:                      # pragma: no cover - defensive
+        with conn:
+            conn.execute("UPDATE principal SET last_seen_at = ? WHERE id = ?",
+                         (utcnow(), row["id"]))
+    except sqlite3.Error:
         # A bookkeeping write must never turn a working request into a 500.
         pass
 
@@ -1138,11 +1151,11 @@ def mute_circuit(conn: sqlite3.Connection, tx: str, rx: str | None = None, *,
     folded_tx, folded_rx = _fold(tx), _fold(rx)
     if not folded_tx:
         raise ValueError("a mute rule needs a transmitter")
-    conn.execute(
-        "INSERT OR IGNORE INTO muted_circuit (tx, rx, note, muted_at, muted_by)"
-        " VALUES (?,?,?,?,?)",
-        (folded_tx, folded_rx, note, utcnow(), by))
-    conn.commit()
+    with conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO muted_circuit (tx, rx, note, muted_at, muted_by)"
+            " VALUES (?,?,?,?,?)",
+            (folded_tx, folded_rx, note, utcnow(), by))
     return one(conn, "SELECT * FROM muted_circuit WHERE tx = ?"
                      " AND COALESCE(rx, '') = COALESCE(?, '')",
                (folded_tx, folded_rx))
@@ -1157,8 +1170,8 @@ def unmute_circuit(conn: sqlite3.Connection, rule_id: int) -> dict | None:
     row = one(conn, "SELECT * FROM muted_circuit WHERE id = ?", (rule_id,))
     if row is None:
         return None
-    conn.execute("DELETE FROM muted_circuit WHERE id = ?", (rule_id,))
-    conn.commit()
+    with conn:
+        conn.execute("DELETE FROM muted_circuit WHERE id = ?", (rule_id,))
     return row
 
 
@@ -1240,18 +1253,18 @@ def delete_circuit(conn: sqlite3.Connection, tx: str | None,
     """
     where, args = _circuit_where(tx, rx)
     conn.execute("PRAGMA foreign_keys = ON")
-    cur = conn.execute(f"DELETE FROM sounding WHERE {where}", args)
-    conn.commit()
+    with conn:
+        cur = conn.execute(f"DELETE FROM sounding WHERE {where}", args)
     return cur.rowcount
 
 
 def record_scan(conn: sqlite3.Connection, archive_id: int, *,
                 result: str, ok: bool) -> None:
-    conn.execute(
-        "UPDATE archive SET last_scan_at = ?, last_scan_result = ?,"
-        " last_scan_ok = ? WHERE id = ?",
-        (utcnow(), result, 1 if ok else 0, archive_id))
-    conn.commit()
+    with conn:
+        conn.execute(
+            "UPDATE archive SET last_scan_at = ?, last_scan_result = ?,"
+            " last_scan_ok = ? WHERE id = ?",
+            (utcnow(), result, 1 if ok else 0, archive_id))
 
 
 def remove_archive(conn: sqlite3.Connection, archive_id: int) -> bool:
@@ -1263,8 +1276,8 @@ def remove_archive(conn: sqlite3.Connection, archive_id: int) -> bool:
     picks the existing soundings straight back up, because `watch.already_done`
     keys on the file name and finds them still there.
     """
-    cur = conn.execute("DELETE FROM archive WHERE id = ?", (archive_id,))
-    conn.commit()
+    with conn:
+        cur = conn.execute("DELETE FROM archive WHERE id = ?", (archive_id,))
     return cur.rowcount > 0
 
 
