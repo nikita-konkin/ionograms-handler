@@ -59,6 +59,13 @@ def test_what_the_fixtures_generate_is_what_the_sounder_reads():
         "the sounder would not read the generated file's sounders")
 
 
+def test_the_consoles_radio_address_is_not_written():
+    address = "10.%d.%d.%d" % tuple(random.randint(1, 254) for _ in range(3))
+    config = Ini(("[General]\nradio_addr=%s\ndec=625\n" % address).encode("ascii"))
+    text = build(golden("fixture_schedule.ini"), config)
+    assert "radio_addr" not in text, "the console's radio_addr reached chirp_config.py"
+
+
 def test_the_sounder_derives_if_rate_from_the_sample_rate_and_decimation():
     config = parsed(build(golden("fixture_schedule.ini"), golden("fixture_config.ini")))
     assert config["if_rate"] == 25000e3 / 625, "if_rate was not derived"

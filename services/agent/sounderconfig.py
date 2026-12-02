@@ -46,7 +46,7 @@ def build(schedule: Ini, config: Ini) -> str:
         lines += [",\n".join(entries), "\n"]
     lines += ["]\n", "\n", receiver + "\n", "\n"]
     for key in config.keys(""):
-        if key in ("config_file", "sound_app", "if_rate"):
+        if key in ("config_file", "sound_app", "if_rate", "radio_addr"):
             continue
         value = _python(config.value("", key))
         if key in ("data_dir", "nas_dest"):
